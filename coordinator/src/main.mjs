@@ -7,6 +7,12 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { LspDecoder, encodeLsp, errorFor, isRequest, responseFor } from "./lsp.mjs";
+import {
+  ConfigLookupError, expandConfigProfiles, findConfigDeclarations, isConfigSource, listConfigProfiles,
+  resolveConfigLookup, updateConfigSourceText,
+} from "./config-repo.mjs";
+import { configReferenceAt, feignMethodAt } from "./java-config-references.mjs";
+import { findApiImplementations, resolveFeignRoutes } from "./api-navigation.mjs";
 
 const PROJECT_GAV_REQUEST = "sts/project/gav";
 const JAVA_CODE_COMPLETE_REQUEST = "sts/javaCodeComplete";
@@ -51,6 +57,16 @@ const CODE_ACTION_REQUEST = "textDocument/codeAction";
 const EXECUTABLE_BOOT_PROJECTS_COMMAND = "sts/spring-boot/executableBootProjects";
 const CONFIGURE_BOOT_RUN_COMMAND = "zed-spring-tools.configure-boot-run";
 const CONFIGURE_BOOT_RUN_TITLE = "Spring Boot: Configure run/debug for a project…";
+const FIND_CONFIG_DECLARATION_COMMAND = "zed-spring-tools.find-config-declaration";
+const FIND_CONFIG_DECLARATION_TITLE = "Spring Boot: Find config declaration";
+const GO_TO_API_IMPLEMENTATION_COMMAND = "zed-spring-tools.go-to-api-implementation";
+const GO_TO_API_IMPLEMENTATION_TITLE = "Spring Boot: Go to API implementation";
+const CONFIG_DECLARATION_ACTION_KIND = "source";
+const DEFINITION_REQUEST = "textDocument/definition";
+const IMPLEMENTATION_REQUEST = "textDocument/implementation";
+const CONFIG_CHOICE_PAGE_SIZE = 6;
+const MAX_CONFIG_DEFINITION_TARGETS = 64;
+const MAX_CONFIG_ACTION_TARGETS = 256;
 // `bootProjectInfo` is the per-file companion to the workspace-wide
 // `executableBootProjects` list: given one document URI it answers Spring's
 // `BootProjectInfo` record — {name, uri, mainClass, buildTool, springBootVersion,
@@ -182,6 +198,8 @@ const MAX_BOOT_PROFILE_ENTRIES = 8;
 const COORDINATOR_COMMANDS = [
   COORDINATOR_CODE_LENS_COMMAND,
   CONFIGURE_BOOT_RUN_COMMAND,
+  FIND_CONFIG_DECLARATION_COMMAND,
+  GO_TO_API_IMPLEMENTATION_COMMAND,
   SHOW_BOOT_PROJECT_INFO_COMMAND,
   GENERATE_STRUCTURE_DOCUMENT_COMMAND,
   CONVERT_PROPERTIES_YAML_COMMAND,
@@ -248,6 +266,15 @@ export class Coordinator {
     this.initializeRequests = new Set();
     this.codeLensRequests = new Map();
     this.codeActionRequests = new Map();
+    this.configSourceDocuments = new Map();
+    this.configRepo = undefined;
+    this.configSearchPaths = undefined;
+    this.apiGatewayRoutes = undefined;
+    this.configDefinitionLinks = false;
+    this.apiNavigationEpoch = 0;
+    this.feignNavigationRequests = new Map();
+    this.springImplementationProvider = false;
+    this.springImplementationRegistrations = new Set();
     this.upgradeRequests = new Map();
     this.inlayHintRequests = new Map();
     this.inlayHintParams = new Map();
@@ -297,6 +324,7 @@ export class Coordinator {
 
   observeZedMessage(message) {
     this.#observeAutomaticLiveConfiguration(message);
+    this.#observeConfigLookupInput(message);
     if (message?.method === "textDocument/inlayHint" && message.id !== undefined) {
       const uri = message.params?.textDocument?.uri;
       this.inlayHintRequests.set(idKey(message.id), {
@@ -320,6 +348,12 @@ export class Coordinator {
     if (message?.method === "$/cancelRequest") {
       const cancelledKey = idKey(message.params?.id);
       this.inlayHintRequests.delete(cancelledKey);
+      const pendingNavigation = this.feignNavigationRequests.get(cancelledKey);
+      if (pendingNavigation) {
+        this.feignNavigationRequests.delete(cancelledKey);
+        this.sendZed(encodeLsp(errorFor(pendingNavigation, "Request cancelled", -32800)));
+        return false;
+      }
     }
     const pendingKey = responseKey(message);
     if (pendingKey !== null && this.zedRequests.has(pendingKey)) {
@@ -334,6 +368,7 @@ export class Coordinator {
     }
     if (isRequest(message) && message.method === "initialize") {
       this.initializeRequests.add(idKey(message.id));
+      this.configDefinitionLinks = message.params?.capabilities?.textDocument?.definition?.linkSupport === true;
     }
     if (isRequest(message) && message.method === CODE_LENS_REQUEST) {
       const uri = message.params?.textDocument?.uri;
@@ -360,6 +395,8 @@ export class Coordinator {
         this.codeActionRequests.set(idKey(message.id), {
           uri,
           only: message.params?.context?.only,
+          range: message.params?.range,
+          configSourceVersion: this.configSourceDocuments.get(uri)?.version,
         });
       }
     }
@@ -368,6 +405,10 @@ export class Coordinator {
     if (this.#handleCoordinatorCodeLensCommand(message)) return false;
     if (this.#handleSpringBuildCommand(message)) return false;
     if (this.#handleConfigureBootRunCommand(message)) return false;
+    if (this.#handleFindConfigDeclaration(message)) return false;
+    if (this.#handleGoToApiImplementation(message)) return false;
+    if (this.#handleConfigDefinitionRequest(message)) return false;
+    if (this.#handleFeignNavigationRequest(message)) return false;
     if (this.#handleShowBootProjectInfoCommand(message)) return false;
     if (this.#handleGenerateStructureDocumentCommand(message)) return false;
     if (this.#handleConvertPropertiesYamlCommand(message)) return false;
@@ -435,7 +476,8 @@ export class Coordinator {
     }
 
     if (pendingKey !== null && this.initializeRequests.delete(pendingKey)) {
-      this.sendZed(encodeLsp(addCoordinatorCommands(message)));
+      this.springImplementationProvider = Boolean(message.result?.capabilities?.implementationProvider);
+      this.sendZed(encodeLsp(addCoordinatorCapabilities(message)));
       return;
     }
 
@@ -506,6 +548,16 @@ export class Coordinator {
       return;
     }
 
+    if (message.method === REGISTER_CAPABILITY && Array.isArray(message.params?.registrations)) {
+      for (const item of message.params.registrations) {
+        if (item?.method === IMPLEMENTATION_REQUEST) this.springImplementationRegistrations.add(item.id);
+      }
+    } else if (message.method === UNREGISTER_CAPABILITY) {
+      const items = message.params?.unregisterations ?? message.params?.unregistrations;
+      for (const item of Array.isArray(items) ? items : []) {
+        if (item?.method === IMPLEMENTATION_REQUEST) this.springImplementationRegistrations.delete(item.id);
+      }
+    }
     if (message.method === PROJECT_GAV_REQUEST) {
       await this.#answer(message, () => standaloneProjectGavs(message.params));
       return;
@@ -542,17 +594,16 @@ export class Coordinator {
     });
   }
 
-  // A run/debug selection prompt is the only request the coordinator sends to
-  // Zed and awaits a response for. It reuses the Zed-namespaced id space and is
-  // settled by observeZedMessage; the timeout keeps a lost prompt from leaking.
-  requestZed(method, params) {
+  // Requests initiated by the coordinator use a session-specific ID and are
+  // settled by observeZedMessage. Bound both human prompts and editor calls.
+  requestZed(method, params, timeoutMs = ZED_REQUEST_TIMEOUT_MS) {
     const id = `zed-spring-tools:${this.sessionId}:zed:${++this.sequence}`;
     const key = idKey(id);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.zedRequests.delete(key);
         reject(new Error("Zed request timed out"));
-      }, ZED_REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       this.zedRequests.set(key, { resolve, reject, timer });
       this.sendZed(encodeLsp({ jsonrpc: "2.0", id, method, params }));
@@ -601,6 +652,9 @@ export class Coordinator {
     this.initializeRequests.clear();
     this.codeLensRequests.clear();
     this.codeActionRequests.clear();
+    this.configSourceDocuments.clear();
+    this.feignNavigationRequests.clear();
+    this.springImplementationRegistrations.clear();
     this.upgradeRequests.clear();
     this.inlayHintRequests.clear();
     this.inlayHintParams.clear();
@@ -942,9 +996,274 @@ export class Coordinator {
         }
       : message;
     const synthetic = syntheticCodeActions(request);
+    const range = request.range;
+    const configSource = this.configSourceDocuments.get(request.uri);
+    if (
+      configSource !== undefined && configSource.version === request.configSourceVersion &&
+      onlyAllowsKind(request.only, CONFIG_DECLARATION_ACTION_KIND)
+    ) {
+      const addNavigation = (title, command) => synthetic.push({
+        title, kind: CONFIG_DECLARATION_ACTION_KIND,
+        command: { title, command, arguments: [{ uri: request.uri, range, version: configSource.version }] },
+      });
+      if (configReferenceAt(configSource, range, { explicit: true }) !== undefined) {
+        addNavigation(FIND_CONFIG_DECLARATION_TITLE, FIND_CONFIG_DECLARATION_COMMAND);
+      }
+      if (feignMethodAt(configSource, range) !== undefined) {
+        addNavigation(GO_TO_API_IMPLEMENTATION_TITLE, GO_TO_API_IMPLEMENTATION_COMMAND);
+      }
+    }
     if (synthetic.length === 0) return normalized;
     const existing = Array.isArray(normalized.result) ? normalized.result : [];
     return { ...normalized, result: [...existing, ...synthetic] };
+  }
+
+  #observeConfigLookupInput(message) {
+    if (message?.method === "workspace/didChangeConfiguration" && message.id === undefined) {
+      const config = message.params?.settings?.["zed-spring-tools"];
+      this.configRepo = config?.configRepo;
+      this.configSearchPaths = config?.configSearchPaths;
+      this.apiGatewayRoutes = config?.apiGatewayRoutes;
+    }
+    const method = message?.method;
+    if (!["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"].includes(method)) return;
+    const document = message.params?.textDocument;
+    const uri = document?.uri;
+    if (!isConfigSource(uri)) return;
+    if (method === "textDocument/didClose") {
+      this.configSourceDocuments.delete(uri);
+      return;
+    }
+    const opening = method === "textDocument/didOpen";
+    const previous = opening ? undefined : this.configSourceDocuments.get(uri);
+    if (previous && document.version <= previous.version) return;
+    const changes = opening ? [{ text: document.text }] : message.params.contentChanges;
+    const updated = updateConfigSourceText(previous, document.version, changes);
+    // LSP sends incremental changes to open buffers, so evicting a live
+    // snapshot cannot be recovered on focus. Keep it until didClose; per-file
+    // size is bounded by updateConfigSourceText.
+    if (updated) this.configSourceDocuments.set(uri, updated);
+    else this.configSourceDocuments.delete(uri);
+  }
+
+  #handleConfigDefinitionRequest(message) {
+    if (!isRequest(message) || message.method !== DEFINITION_REQUEST ||
+        typeof this.configRepo !== "string" || this.configRepo.trim() === "") return false;
+    const uri = message.params?.textDocument?.uri;
+    const source = this.configSourceDocuments.get(uri);
+    const position = message.params?.position;
+    const reference = configReferenceAt(source, { start: position, end: position });
+    if (reference === undefined) return false;
+
+    // Zed also asks for definitions on modifier-hover. Never prompt or notify
+    // on this path; leave misses and unreadable config to ordinary LSP routing.
+    // The explicit Code Action still offers profile selection and diagnostics.
+    let targets;
+    try {
+      const lookup = resolveConfigLookup(this.worktree, this.configRepo, uri, this.configSearchPaths);
+      targets = findConfigDeclarations(lookup, lookup.profiles, reference.query, MAX_CONFIG_DEFINITION_TARGETS);
+    } catch {
+      return false;
+    }
+    if (targets.length === 0 || targets.length > MAX_CONFIG_DEFINITION_TARGETS) return false;
+    const result = targets.map(({ uri, range }) => this.configDefinitionLinks ? {
+      originSelectionRange: reference.range, targetUri: uri, targetRange: range, targetSelectionRange: range,
+    } : { uri, range });
+    this.sendZed(encodeLsp(responseFor(message, result)));
+    return true;
+  }
+
+  #handleFindConfigDeclaration(message) {
+    if (!isRequest(message) || message.method !== EXECUTE_SPRING_COMMAND ||
+        message.params?.command !== FIND_CONFIG_DECLARATION_COMMAND) return false;
+    this.sendZed(encodeLsp(responseFor(message, null)));
+    void this.#findConfigDeclaration(message.params.arguments?.[0]).catch((error) => {
+      const detail = error instanceof ConfigLookupError ? error.message : "Local config lookup could not complete.";
+      this.#showInfo(`Spring Boot: ${detail}`);
+    });
+    return true;
+  }
+
+  async #findConfigDeclaration(argument) {
+    const source = this.configSourceDocuments.get(argument?.uri);
+    const range = argument?.range;
+    const reference = configReferenceAt(source, range, { explicit: true });
+    if (reference === undefined || source.version !== argument.version) {
+      throw new ConfigLookupError("The property reference changed. Open Code Actions again at the property.");
+    }
+    const configuredRepo = this.configRepo;
+    const searchPaths = this.configSearchPaths;
+    const lookup = resolveConfigLookup(this.worktree, configuredRepo, argument.uri, searchPaths);
+    let selected = lookup.profiles;
+    if (selected.length === 0) {
+      const profiles = listConfigProfiles(lookup);
+      if (profiles.length > 0) {
+        const choices = [...profiles.map((value) => ({ title: `Profile: ${value}`, value })),
+          { title: "Base files only", value: null }];
+        const chosen = await this.#chooseConfigItem("Select a profile for local config lookup.", choices);
+        if (chosen === undefined) return;
+        selected = chosen.value === null ? [] : expandConfigProfiles(lookup, [chosen.value]);
+      }
+    }
+    const stillCurrent = () => !this.closed && this.configRepo === configuredRepo && this.configSearchPaths === searchPaths &&
+      this.configSourceDocuments.get(argument.uri) === source;
+    if (!stillCurrent()) return;
+    const findMatches = () => {
+      const matches = findConfigDeclarations(lookup, selected, reference.query, MAX_CONFIG_ACTION_TARGETS);
+      if (matches.length > MAX_CONFIG_ACTION_TARGETS) {
+        throw new ConfigLookupError("Too many matching declarations. Run the lookup with a narrower key or config search path.");
+      }
+      return matches;
+    };
+    const matches = findMatches();
+    if (matches.length === 0) {
+      throw new ConfigLookupError("No matching declaration was found in the selected local config files.");
+    }
+    const destination = matches.length === 1 ? matches[0] :
+      (await this.#chooseConfigItem("Select a local config declaration (file and line).", matches.map((value) => ({
+        value, title: `${value.relativePath}:${value.range.start.line + 1}:${value.range.start.character + 1}`,
+      }))))?.value;
+    if (destination === undefined || !stillCurrent()) return;
+    // Revalidate locations after the user had time to edit or replace a file.
+    if (matches.length > 1 && !findMatches().some((current) =>
+      current.uri === destination.uri && current.range.start.line === destination.range.start.line &&
+      current.range.start.character === destination.range.start.character)) {
+      throw new ConfigLookupError("The declaration moved. Run the lookup again.");
+    }
+    const opened = await this.requestZed(SHOW_DOCUMENT, {
+      uri: destination.uri, takeFocus: true, external: false, selection: destination.range,
+    }, this.requestTimeoutMs).catch(() => undefined);
+    if (opened?.success !== true) {
+      this.#showInfo(`Spring Boot: Zed did not open ${destination.relativePath}:${destination.range.start.line + 1}. Open that file in the selected config repo.`);
+    }
+  }
+
+  #handleGoToApiImplementation(message) {
+    if (!isRequest(message) || message.method !== EXECUTE_SPRING_COMMAND ||
+        message.params?.command !== GO_TO_API_IMPLEMENTATION_COMMAND) return false;
+    this.sendZed(encodeLsp(responseFor(message, null)));
+    const epoch = ++this.apiNavigationEpoch;
+    void this.#goToApiImplementation(message.params.arguments?.[0], epoch).catch((error) => {
+      if (this.closed || this.apiNavigationEpoch !== epoch) return;
+      const detail = error instanceof ConfigLookupError ? error.message : "The Spring endpoint index could not be searched. Try Go to Symbol in Project.";
+      this.#showInfo(`Spring Boot: ${detail}`);
+    });
+    return true;
+  }
+
+  async #goToApiImplementation(argument, epoch) {
+    const uri = argument?.uri;
+    const source = this.configSourceDocuments.get(uri);
+    const method = feignMethodAt(source, argument?.range);
+    if (!method || source.version !== argument.version) {
+      throw new ConfigLookupError("The Feign declaration changed. Open Code Actions again on its method.");
+    }
+    const lookup = await this.#indexedApiLookup(uri, source, method, () => this.apiNavigationEpoch === epoch);
+    if (!lookup?.stillCurrent()) return;
+    const { find, stillCurrent } = lookup;
+    const { targets, incomplete } = find();
+    if (targets.length === 0) {
+      throw new ConfigLookupError("No indexed controller matched the Feign route. Check the local route config or search in Go to Symbol in Project.");
+    }
+    let destination;
+    if (targets.length === 1 && !incomplete) destination = targets[0];
+    else {
+      const prompt = incomplete ? "Some routes or service names could not be confirmed. Select a matching local controller to continue." :
+        "Select a local controller method.";
+      destination = (await this.#chooseConfigItem(prompt, targets.map((target) => {
+        const file = `${target.relativePath}:${target.range.start.line + 1}:${target.range.start.character + 1}`;
+        const route = target.routes.values().next().value;
+        const more = target.routes.size > 1 ? ` (+${target.routes.size - 1} variants)` : "";
+        const config = [...target.files]; // Route config first, then endpoint corroboration.
+        const evidence = config.length ? ` • ${config[0]}${config.length > 1 ? ` +${config.length - 1}` : ""}` : "";
+        const service = target.service ? ` (${target.service})` : "";
+        return { value: target, title: `${method.verb} ${route}${more} — ${target.label}${service} — ${file}${evidence}` };
+      })))?.value;
+      if (!destination || !stillCurrent()) return;
+      const unchanged = find().targets.some((current) => sameLocation(current, destination) &&
+        current.label === destination.label && current.service === destination.service &&
+        JSON.stringify([...current.routes]) === JSON.stringify([...destination.routes]));
+      if (!unchanged) throw new ConfigLookupError("The selected API mapping changed. Run the lookup again.");
+    }
+    const opened = await this.requestZed(SHOW_DOCUMENT, {
+      uri: destination.uri, takeFocus: true, external: false, selection: destination.range,
+    }, this.requestTimeoutMs).catch(() => undefined);
+    if (opened?.success !== true && stillCurrent()) {
+      this.#showInfo(`Spring Boot: Zed did not open ${destination.relativePath}:${destination.range.start.line + 1}. Open that file or use Go to Symbol in Project.`);
+    }
+  }
+
+  #handleFeignNavigationRequest(message) {
+    if (!isRequest(message)) return false;
+    const definition = message.method === DEFINITION_REQUEST;
+    if (!definition && message.method !== IMPLEMENTATION_REQUEST) return false;
+    const uri = message.params?.textDocument?.uri;
+    const source = this.configSourceDocuments.get(uri);
+    const position = message.params?.position;
+    const method = feignMethodAt(source, { start: position, end: position }, { nameOnly: definition });
+    if (!method) {
+      // Ordinary definitions still go to Spring. Implementation requests also
+      // pass through if upstream advertised them. Zed routes Java independently.
+      if (definition || this.springImplementationProvider || this.springImplementationRegistrations.size > 0) return false;
+      this.sendZed(encodeLsp(responseFor(message, null)));
+      return true;
+    }
+    const key = idKey(message.id);
+    const isPending = () => this.feignNavigationRequests.get(key) === message;
+    this.feignNavigationRequests.set(key, message);
+    const answer = (result, notice) => {
+      if (this.closed || !isPending()) return;
+      this.feignNavigationRequests.delete(key);
+      this.sendZed(encodeLsp(responseFor(message, result)));
+      // Zed also sends definitions for modifier-hover. Do not show a notice
+      // just because the pointer passed over a Feign method.
+      if (!definition && notice) this.#showInfo(notice);
+    };
+    void this.#indexedApiLookup(uri, source, method, isPending).then((lookup) => {
+      if (!lookup?.stillCurrent()) return answer(null);
+      const { targets, incomplete } = lookup.find();
+      if (incomplete || targets.length === 0) {
+        return answer(null, "Spring Boot: No confident API jump. Use the Go to API implementation Code Action to review local routes.");
+      }
+      return answer(targets.map(({ uri, range }) => definition && this.configDefinitionLinks ? {
+        originSelectionRange: method.range, targetUri: uri, targetRange: range, targetSelectionRange: range,
+      } : { uri, range }));
+    }).catch(() => answer(null,
+      "Spring Boot: API lookup could not complete. Use the Go to API implementation Code Action for details."));
+    return true;
+  }
+
+  async #indexedApiLookup(uri, source, method, active) {
+    const worktree = this.worktree;
+    const repo = this.configRepo;
+    const searchPaths = this.configSearchPaths;
+    const gateway = this.apiGatewayRoutes;
+    const stillCurrent = () => !this.closed && active() && this.configSourceDocuments.get(uri) === source &&
+      this.configRepo === repo && this.configSearchPaths === searchPaths && this.apiGatewayRoutes === gateway;
+    const resolve = () => resolveFeignRoutes(uri, method, worktree, repo, searchPaths, gateway);
+    resolve(); // Reject incomplete local configuration before consulting the index.
+    const symbols = await this.requestSpring("workspace/symbol", { query: "@/" });
+    if (!stillCurrent()) return;
+    const find = () => findApiImplementations(symbols, resolve(), { worktree, repo, searchPaths,
+      verb: method.verb, sourceAt: (candidate) => this.configSourceDocuments.get(candidate) });
+    return { find, stillCurrent };
+  }
+
+  async #chooseConfigItem(prompt, items) {
+    let page = 0;
+    const pages = Math.ceil(items.length / CONFIG_CHOICE_PAGE_SIZE);
+    while (!this.closed) {
+      const options = items.slice(page * CONFIG_CHOICE_PAGE_SIZE, (page + 1) * CONFIG_CHOICE_PAGE_SIZE);
+      const actions = options.map(({ title }) => ({ title }));
+      if (page > 0) actions.push({ title: "Previous page" });
+      if (page + 1 < pages) actions.push({ title: "Next page" });
+      const response = await this.requestZed("window/showMessageRequest", {
+        type: 3, message: pages === 1 ? prompt : `${prompt} (${page + 1}/${pages})`, actions,
+      });
+      if (response?.title === "Previous page" && page > 0) page -= 1;
+      else if (response?.title === "Next page" && page + 1 < pages) page += 1;
+      else return options.find(({ title }) => title === response?.title);
+    }
   }
 
   // Spring's own handler for these commands spawns Maven or Gradle inside the
@@ -2090,19 +2409,26 @@ export function standaloneProjectGavs(params) {
   return projectUris.map(() => null);
 }
 
-function addCoordinatorCommands(message) {
-  const commands = message?.result?.capabilities?.executeCommandProvider?.commands;
-  if (!Array.isArray(commands)) return message;
+function addCoordinatorCapabilities(message) {
+  const capabilities = message?.result?.capabilities;
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return message;
+  const provider = capabilities.executeCommandProvider;
+  // Standalone Spring can register its own commands dynamically rather than
+  // declaring them here. The coordinator's static commands exist either way.
+  const commands = Array.isArray(provider?.commands) ? provider.commands : [];
   const missing = COORDINATOR_COMMANDS.filter((command) => !commands.includes(command));
-  if (missing.length === 0) return message;
+  const { definitionProvider, implementationProvider } = capabilities;
+  if (missing.length === 0 && definitionProvider && implementationProvider) return message;
   return {
     ...message,
     result: {
       ...message.result,
       capabilities: {
-        ...message.result.capabilities,
+        ...capabilities,
+        definitionProvider: definitionProvider === false ? true : (definitionProvider ?? true),
+        implementationProvider: implementationProvider === false ? true : (implementationProvider ?? true),
         executeCommandProvider: {
-          ...message.result.capabilities.executeCommandProvider,
+          ...provider,
           commands: [...commands, ...missing],
         },
       },

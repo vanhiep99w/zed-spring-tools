@@ -7,6 +7,18 @@ const RUNTIME_VERSION: &str = "0.2.0-alpha.1";
 const COORDINATOR_FILES: &[(&str, &str)] = &[
     ("main.mjs", include_str!("../coordinator/src/main.mjs")),
     ("lsp.mjs", include_str!("../coordinator/src/lsp.mjs")),
+    (
+        "config-repo.mjs",
+        include_str!("../coordinator/src/config-repo.mjs"),
+    ),
+    (
+        "java-config-references.mjs",
+        include_str!("../coordinator/src/java-config-references.mjs"),
+    ),
+    (
+        "api-navigation.mjs",
+        include_str!("../coordinator/src/api-navigation.mjs"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
