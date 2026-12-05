@@ -496,6 +496,8 @@ test("Spring initialize advertises the coordinator-owned commands", async () => 
       "sts/server-command",
       "zed-spring-tools.explain-code-lens",
       "zed-spring-tools.configure-boot-run",
+      "zed-spring-tools.find-config-declaration",
+      "zed-spring-tools.go-to-api-implementation",
       "zed-spring-tools.show-boot-project-info",
       "zed-spring-tools.generate-structure-document",
       "zed-spring-tools.convert-properties-yaml",
