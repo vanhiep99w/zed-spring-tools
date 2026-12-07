@@ -1,0 +1,60 @@
+name: Build Zed extension artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Builder revision used by the upstream Zed extension registry CI.
+      ZED_EXTENSION_CLI_REV: 9ee3c503a4bbbc6b4a0f8a789acca4871d773223
+      ZED_EXTENSION_CLI_SHA256: a6fca5ef11ff23f0ef8b03bd2453270591c9fc6c03700c3c92017e5082ada757
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust toolchain
+        run: |
+          rustup show
+          rustup target add wasm32-wasip2
+          cargo fetch --locked
+
+      - name: Download and verify the Zed packager
+        run: |
+          cli="$RUNNER_TEMP/zed-extension"
+          curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            "https://zed-extension-cli.nyc3.digitaloceanspaces.com/$ZED_EXTENSION_CLI_REV/x86_64-unknown-linux-gnu/zed-extension" \
+            --output "$cli"
+          printf '%s  %s\n' "$ZED_EXTENSION_CLI_SHA256" "$cli" | sha256sum --check --strict
+          chmod +x "$cli"
+
+      - name: Build and check the installable package
+        run: |
+          output="$RUNNER_TEMP/zed-package"
+          scratch="$RUNNER_TEMP/zed-build-cache"
+          mkdir -p "$output" "$scratch"
+          "$RUNNER_TEMP/zed-extension" --source-dir "$GITHUB_WORKSPACE" --output-dir "$output" --scratch-dir "$scratch"
+          git diff --exit-code -- Cargo.lock
+          tar -tzf "$output/archive.tar.gz" > "$output/contents.txt"
+          for entry in extension.toml extension.wasm grammars/properties.wasm; do
+            grep -Fx "./$entry" "$output/contents.txt"
+          done
+
+      - name: Upload the Spring Tools package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spring-tools-zed-extension
+          path: ${{ runner.temp }}/zed-package/archive.tar.gz
+          if-no-files-found: error
+          retention-days: 14
